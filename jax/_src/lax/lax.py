@@ -104,6 +104,8 @@ def _validate_shapes(shapes: Sequence[Shape]):
       raise TypeError(msg)
 
   assert shapes
+  if config.dynamic_shapes.value:
+    return
   foreach(_check_static_shape, shapes)
 
 def _try_broadcast_shapes(*shapes: tuple[int, ...], name: str) -> tuple[int, ...]:
@@ -244,6 +246,18 @@ def broadcast_shardings(*avals):
   return broadcasting_sharding_rule('broadcast_shardings', *aval_list)
 
 def _identity(x, **_): return x
+
+def _extract_tracers_dyn_shape(shape: Sequence[Any]):
+  dyn = [d for d in shape if isinstance(d, core.Tracer)]
+  static = tuple(None if isinstance(d, core.Tracer) else operator.index(d)
+                 for d in shape)
+  return dyn, static
+
+def _merge_dyn_shape(static_shape: Sequence[int | None], dyn_shape: Sequence[Any]):
+  it = iter(dyn_shape)
+  out = tuple(next(it) if d is None else d for d in static_shape)
+  assert next(it, None) is None
+  return out
 
 
 ### traceables
@@ -2236,6 +2250,15 @@ def concatenate(operands: Array | Sequence[ArrayLike], dimension: int) -> Array:
     op, = operands
     if isinstance(op, Array):
       return op
+  if config.dynamic_shapes.value and any(
+      isinstance(np.shape(o)[dimension], core.Tracer) for o in operands):
+    sizes = [np.shape(o)[dimension] for o in operands]
+    dt = next(d.dtype for d in sizes if isinstance(d, core.Tracer))
+    to_dt = lambda d: _convert_element_type(d, dt)
+    out_size = to_dt(sizes[0])
+    for sz in sizes[1:]:
+      out_size = add(out_size, to_dt(sz))
+    return dyn_concatenate_p.bind(*operands, out_size, dimension=dimension)
   operands = core.auto_insert_reshard(*operands)
   return concatenate_p.bind(*operands, dimension=dimension)
 
@@ -3714,10 +3737,15 @@ def broadcast_in_dim(operand: ArrayLike, shape: Shape,
       isinstance(operand, Array) and out_sharding is None):
     return operand
   operand_aval = typeof(operand)
-  if (operand_aval.shape == shape and
+  if (core.definitely_equal_shape(operand_aval.shape, shape) and
       list(broadcast_dimensions) == list(range(operand_aval.ndim)) and
       out_sharding is not None and operand_aval.sharding != out_sharding):
     return pjit.reshard(operand, out_sharding)
+  if config.dynamic_shapes.value:
+    dyn_shape, shape = _extract_tracers_dyn_shape(shape)
+    return broadcast_in_dim_p.bind(
+        operand, *dyn_shape, shape=shape,
+        broadcast_dimensions=tuple(broadcast_dimensions), sharding=out_sharding)
   return broadcast_in_dim_p.bind(
       operand, shape=tuple(shape),
       broadcast_dimensions=tuple(broadcast_dimensions), sharding=out_sharding)
@@ -4464,6 +4492,7 @@ def zeros_like_shaped_array(aval: ShapedArray) -> Array:
     out = pjit.relayout(out, aval.layout)
   return out
 ad_util.aval_zeros_likers[ShapedArray] = zeros_like_shaped_array
+ad_util.aval_zeros_likers[core.DShapedArray] = zeros_like_shaped_array
 
 def empty_like_shaped_array(aval):
   out = core.pvary(empty2(aval.dtype, memory_space=aval.memory_space),
@@ -5460,6 +5489,8 @@ def _unbroadcast(aval, x):
     if config.enable_checks.value:
       assert all(aval.shape[i] == 1 for i in dims)
     x = reduce_sum(x, dims) if dims else x
+    if type(aval) is core.DShapedArray:
+      return expand_dims(x, dims) if dims else x
     return reshape(x, aval.shape, out_sharding=aval.sharding)
 
 def _maybe_broadcast(target_shape, x, target_sharding):
@@ -9095,19 +9126,35 @@ def _broadcast_in_dim_memory_space_rule(operand, *, shape, broadcast_dimensions,
                                         sharding):
   return operand.memory_space
 
+def _dyn_bcast_aval(op_aval, dyn, shape, bdims):
+  if any(d.aval.ndim != 0 or not dtypes.issubdtype(d.aval.dtype, np.integer) for d in dyn):
+    raise TypeError(f"broadcast_in_dim dynamic dims must be int scalars: {dyn}")
+  full = tuple(int(d.val) if type(d) is core.Literal else d
+               for d in _merge_dyn_shape(shape, dyn))
+  if (op_aval.ndim != len(bdims) or len(bdims) != len(set(bdims)) or
+      not set(bdims).issubset(range(len(full))) or
+      not all(core.definitely_equal_one_of_dim(op_aval.shape[i], [1, full[bdims[i]]])
+              for i in range(op_aval.ndim))):
+    raise TypeError(f"incompatible broadcast_in_dim {op_aval.shape} -> {full} via {bdims}")
+  ty = ShapedArray if all(type(d) is int for d in full) else core.DShapedArray
+  return ty(full, op_aval.dtype, op_aval.weak_type)
+
 def _broadcast_in_dim_typecheck_rule(
-    _, operand, shape, broadcast_dimensions, sharding):
+    _, operand, *dyn_shape, shape, broadcast_dimensions, sharding):
+  if dyn_shape:
+    return [_dyn_bcast_aval(operand.aval, dyn_shape, shape, broadcast_dimensions)], core.no_effects
   out_aval, effects = broadcast_in_dim_p.abstract_eval(
       operand.aval, shape=shape, broadcast_dimensions=broadcast_dimensions,
       sharding=sharding)
   return [out_aval], effects
 
-def _broadcast_in_dim_transpose_rule(ct, operand,
+def _broadcast_in_dim_transpose_rule(ct, operand, *dyn_shape,
                                      shape, broadcast_dimensions, sharding):
+  dyn_cts = [None] * len(dyn_shape)
   if not isinstance(operand, ad.UndefinedPrimal):
-    return [None]  # transpose wrt literal
+    return [None, *dyn_cts]  # transpose wrt literal
   if type(ct) is ad_util.Zero:
-    return [ad_util.Zero(operand.aval)]
+    return [ad_util.Zero(operand.aval), *dyn_cts]
   ct_s = operand.aval.sharding
   unit_dims = [
       i for i, (sh, spec) in enumerate(zip(operand.aval.shape, ct_s.spec.partitions))
@@ -9117,7 +9164,8 @@ def _broadcast_in_dim_transpose_rule(ct, operand,
   axes = tuple_delete(tuple(range(len(shape))), bdims)
   ct_s = ct_s.update(spec=ct_s.spec.update(
       partitions=tuple_delete(ct_s.spec.partitions, unit_dims)))
-  return [expand_dims(reduce_sum(ct, axes, out_sharding=ct_s), unit_dims)]
+  out_s = None if dyn_shape else ct_s
+  return [expand_dims(reduce_sum(ct, axes, out_sharding=out_s), unit_dims), *dyn_cts]
 
 def _broadcast_in_dim_batch_rule(axis_data, batched_args, batch_dims, shape,
                                  broadcast_dimensions, sharding):
@@ -9143,8 +9191,8 @@ def _broadcast_in_dim_batch_rule(axis_data, batched_args, batch_dims, shape,
   return result, 0
 
 def _broadcast_in_dim_fwd_rule(eqn):
-  v, = eqn.invars
-  if (core.definitely_equal_shape(eqn.params['shape'], v.aval.shape)
+  v, *dyn = eqn.invars
+  if (not dyn and core.definitely_equal_shape(eqn.params['shape'], v.aval.shape)
       and (eqn.params['sharding'] is None or
            eqn.params['sharding'] == v.aval.sharding)):
     return [0], None
@@ -9152,33 +9200,44 @@ def _broadcast_in_dim_fwd_rule(eqn):
     return [None], eqn
 
 def _broadcast_in_dim_staging_rule(
-    trace, source_info, x, shape, broadcast_dimensions, sharding):
+    trace, source_info, x, *dyn, shape, broadcast_dimensions, sharding):
   params = dict(shape=shape, broadcast_dimensions=broadcast_dimensions,
                 sharding=sharding)
+  if dyn:
+    aval = _dyn_bcast_aval(x.aval, dyn, shape, broadcast_dimensions)
+    return trace.emit_eqn([x, *dyn], [aval], broadcast_in_dim_p, params,
+                          core.no_effects, source_info)[0]
   return trace.default_process_primitive(broadcast_in_dim_p, (x,), params,
                                          source_info=source_info)
 
 def _broadcast_in_dim_jvp_rule(primals, tangents, *, shape, broadcast_dimensions,
                                sharding):
-  operand, = primals
+  operand, *dyn = primals
   operand_dot, *_ = tangents
-  y = broadcast_in_dim_p.bind(operand, shape=shape,
+  y = broadcast_in_dim_p.bind(operand, *dyn, shape=shape,
                               broadcast_dimensions=broadcast_dimensions,
                               sharding=sharding)
   if type(operand_dot) is ad_util.Zero:
     y_dot = ad_util.p2tz(y)
   else:
-    y_dot = broadcast_in_dim_p.bind(operand_dot, shape=shape,
+    y_dot = broadcast_in_dim_p.bind(operand_dot, *dyn, shape=shape,
                                     broadcast_dimensions=broadcast_dimensions,
                                     sharding=sharding)
   return y, y_dot
 
-def _broadcast_in_dim_partial_eval(
-    trace, operand, shape, broadcast_dimensions, sharding):
-  return trace.default_process_primitive(
-      broadcast_in_dim_p, (operand,),
-      dict(shape=shape, broadcast_dimensions=broadcast_dimensions,
-           sharding=sharding))
+def _broadcast_in_dim_lin(_, nzs, operand, *dyn, **params):
+  y = broadcast_in_dim_p.bind(operand, *dyn, **params)
+  def lin(dyn_res, _sres, t, *_):
+    return (broadcast_in_dim_p.bind(t, *dyn_res, **params)
+            if nzs[0] else ad_util.p2tz(y))
+  return y, nzs[0], dyn, None, lin
+
+def _broadcast_in_dim_impl(operand, *dyn, shape, broadcast_dimensions, sharding):
+  if dyn:
+    shape = _merge_dyn_shape(shape, [int(d) for d in dyn])
+  return dispatch.apply_primitive(
+      broadcast_in_dim_p, operand, shape=shape,
+      broadcast_dimensions=broadcast_dimensions, sharding=sharding)
 
 def _broadcast_in_dim_layout_rule(out_aval, operand, *, shape,
                                   broadcast_dimensions, sharding):
@@ -9233,12 +9292,14 @@ broadcast_in_dim_p = standard_primitive(
     ur_rule=_broadcast_in_dim_ur_rule,
     memory_space_rule=_broadcast_in_dim_memory_space_rule,
     layout_rule=_broadcast_in_dim_layout_rule)
-broadcast_in_dim_p.def_impl(partial(dispatch.apply_primitive, broadcast_in_dim_p))
+broadcast_in_dim_p.def_impl(_broadcast_in_dim_impl)
 ad.primitive_jvps[broadcast_in_dim_p] = _broadcast_in_dim_jvp_rule
+ad.primitive_linearizations[broadcast_in_dim_p] = _broadcast_in_dim_lin
 ad.primitive_transposes[broadcast_in_dim_p] = _broadcast_in_dim_transpose_rule
 batching.fancy_primitive_batchers[broadcast_in_dim_p] = _broadcast_in_dim_batch_rule
 pe.forwarding_rules[broadcast_in_dim_p] = _broadcast_in_dim_fwd_rule
-pe.custom_partial_eval_rules[broadcast_in_dim_p] = _broadcast_in_dim_partial_eval
+pe.custom_partial_eval_rules[broadcast_in_dim_p] = partial(
+    pe.typecheck_partial_eval, broadcast_in_dim_p)
 pe.custom_staging_rules[broadcast_in_dim_p] = _broadcast_in_dim_staging_rule
 core.custom_typechecks[broadcast_in_dim_p] = _broadcast_in_dim_typecheck_rule
 
@@ -9455,7 +9516,7 @@ def _concatenate_shape_rule(*operands, **kwargs):
     raise TypeError(msg.format(dimension, ", ".join([str(o.shape) for o in operands])))
   shapes = [operand.shape[:dimension] + operand.shape[dimension+1:]
             for operand in operands]
-  if shapes[:-1] != shapes[1:]:
+  if not all(core.definitely_equal_shape(shapes[0], s) for s in shapes[1:]):
     msg = ("Cannot concatenate arrays with shapes that differ in dimensions "
            "other than the one being concatenated: concatenating along "
            "dimension {} for shapes {}.")
@@ -9546,6 +9607,77 @@ ad.deflinear2(concatenate_p, _concatenate_transpose_rule)
 ad.primitive_transposes[concatenate_p] = _concatenate_transpose_rule
 batching.primitive_batchers[concatenate_p] = _concatenate_batch_rule
 lax_utils.register_unreduced_lojax(concatenate_p)
+
+def _dyn_concat_aval(ops, out_size, dimension):
+  op_avals = [o.aval for o in ops]
+  if (not op_avals or any(a.ndim != op_avals[0].ndim for a in op_avals) or
+      not 0 <= dimension < op_avals[0].ndim):
+    raise TypeError(f"invalid dyn_concatenate operands {op_avals}, {dimension=}")
+  check_same_dtypes('dyn_concatenate', *op_avals)
+  rest = lambda s: s[:dimension] + s[dimension + 1:]
+  if not all(core.definitely_equal_shape(rest(op_avals[0].shape), rest(a.shape))
+             for a in op_avals[1:]):
+    raise TypeError(f"dyn_concatenate non-concat dims mismatch: {[a.shape for a in op_avals]}")
+  if out_size.aval.ndim != 0 or not dtypes.issubdtype(out_size.aval.dtype, np.integer):
+    raise TypeError(f"dyn_concatenate out_size must be scalar int, got {out_size.aval}")
+  sz = int(out_size.val) if type(out_size) is core.Literal else out_size
+  s0 = op_avals[0].shape
+  shape = (*s0[:dimension], sz, *s0[dimension + 1:])
+  ty = ShapedArray if all(type(d) is int for d in shape) else core.DShapedArray
+  return ty(shape, op_avals[0].dtype)
+
+def _dyn_concat_impl(*args, dimension):
+  *ops, out_size = args
+  res = concatenate_p.bind(*ops, dimension=dimension)
+  assert res.shape[dimension] == int(out_size), (res.shape[dimension], int(out_size))
+  return res
+
+def _dyn_concat_staging(trace, source_info, *args, dimension):
+  aval = _dyn_concat_aval(args[:-1], args[-1], dimension)
+  return trace.emit_eqn(list(args), [aval], dyn_concatenate_p,
+                        dict(dimension=dimension), core.no_effects, source_info)[0]
+
+def _dyn_concat_typecheck(_, *atoms, dimension):
+  return [_dyn_concat_aval(atoms[:-1], atoms[-1], dimension)], core.no_effects
+
+def _dyn_concat_jvp(primals, tangents, *, dimension):
+  out = dyn_concatenate_p.bind(*primals, dimension=dimension)
+  return out, dyn_concatenate_p.bind(
+      *(ad.instantiate_zeros(t) for t in tangents[:-1]), primals[-1], dimension=dimension)
+
+def _dyn_concat_lin(_, nzs, *args, dimension):
+  out = dyn_concatenate_p.bind(*args, dimension=dimension)
+  out_nz = any(nzs[:-1])
+  lin = lambda sz, _s, *ts: (
+      dyn_concatenate_p.bind(*(ad.instantiate_zeros(t) for t in ts[:-1]), sz, dimension=dimension)
+      if out_nz else ad_util.p2tz(out))
+  return out, out_nz, args[-1], None, lin
+
+def _dyn_concat_transpose(ct, *args, dimension):
+  *ops, out_size = args
+  if type(ct) is ad_util.Zero:
+    return [ad_util.Zero(o.aval.to_ct_aval()) if ad.is_undefined_primal(o)
+            else None for o in ops] + [None]
+  dt = typeof(out_size).dtype
+  offset = _convert_element_type(0, dt)
+  cts = []
+  for o in ops:
+    sz = (o.aval if ad.is_undefined_primal(o) else typeof(o)).shape[dimension]
+    sz_val = _convert_element_type(sz, dt)
+    cts.append(slicing.dyn_slice_1d(ct, offset, sz if isinstance(sz, core.Tracer) else sz_val, axis=dimension)
+               if ad.is_undefined_primal(o) else None)
+    offset = add(offset, sz_val)
+  return cts + [None]
+
+dyn_concatenate_p = Primitive('dyn_concatenate')
+dyn_concatenate_p.def_impl(_dyn_concat_impl)
+pe.custom_partial_eval_rules[dyn_concatenate_p] = partial(
+    pe.typecheck_partial_eval, dyn_concatenate_p)
+pe.custom_staging_rules[dyn_concatenate_p] = _dyn_concat_staging
+core.custom_typechecks[dyn_concatenate_p] = _dyn_concat_typecheck
+ad.primitive_jvps[dyn_concatenate_p] = _dyn_concat_jvp
+ad.primitive_linearizations[dyn_concatenate_p] = _dyn_concat_lin
+ad.primitive_transposes[dyn_concatenate_p] = _dyn_concat_transpose
 
 def _concatenate_tree(xs, dimension: int):
   # concatenate can be slow to compile for wide concatenations, so form a
@@ -10721,10 +10853,10 @@ lax_utils.register_unreduced_lojax(transpose_p)
 def _select_shape_rule(which, *cases):
   if len(cases) == 0:
     raise TypeError("select must have at least one case")
-  if any(case.shape != cases[0].shape for case in cases[1:]):
+  if any(not core.definitely_equal_shape(case.shape, cases[0].shape) for case in cases[1:]):
     msg = "select cases must have the same shapes, got [{}]."
     raise TypeError(msg.format(", ".join([str(c.shape) for c in cases])))
-  if which.shape and which.shape != cases[0].shape:
+  if which.shape and not core.definitely_equal_shape(which.shape, cases[0].shape):
     msg = ("select `which` must be scalar or have the same shape as cases, "
            "got `which` shape {} but case shape {}.")
     raise TypeError(msg.format(which.shape, cases[0].shape))
@@ -11266,8 +11398,10 @@ def _reduce_chooser_jvp_rule(g, ans, operand, *, axes, out_sharding, reduction_o
   # locations in a single pass (rather than comparing equality) and use a
   # gather, and/or even push along the chosen elements of g (b/112040122)
   shape = [1 if i in axes else d for i, d in enumerate(operand.shape)]
+  ans_b = (expand_dims(ans, axes) if type(typeof(operand)) is core.DShapedArray
+           else reshape(ans, shape))
   location_indicators = convert_element_type(
-      _eq_meet(operand, reshape(ans, shape)), g.dtype)
+      _eq_meet(operand, ans_b), g.dtype)
   counts = reduce_sum(location_indicators, axes)
   return div(reduce_sum(mul(g, location_indicators), axes), counts)
 

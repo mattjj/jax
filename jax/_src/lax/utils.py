@@ -416,6 +416,11 @@ def standard_abstract_eval(
     out_aval = out_aval.update(layout=out_layout)
     core.check_avals_context_mesh([out_aval], prim.name)
     return out_aval
+  elif least_specialized is core.DShapedArray:
+    shape = shape_rule(*avals, **kwargs)
+    ty = (core.ShapedArray if all(type(d) is int for d in shape)
+          else core.DShapedArray)
+    return ty(shape, dtype_rule(*avals, **kwargs), weak_type=weak_type)
   else:
     raise TypeError(avals, least_specialized)
 

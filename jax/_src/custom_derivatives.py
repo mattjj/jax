@@ -249,7 +249,9 @@ class custom_jvp[ReturnValue]:
   @partial(traceback_util.api_boundary,
            repro_api_name="jax.custom_jvp.__call__")
   def __call__(self, *args: Any, **kwargs: Any) -> ReturnValue:
-    if config.custom_jvp3.value:
+    if config.custom_jvp3.value and not any(
+        type(core.typeof(x)) is core.DShapedArray
+        for x in tree_leaves((args, kwargs)) if isinstance(x, core.Tracer)):
       from jax._src.hijax import custom_jvp3  # pyrefly: ignore[missing-import]
       f = custom_jvp3(self.fun, self.nondiff_argnums)
       f.defjvp(self.jvp, symbolic_zeros=self.symbolic_zeros)

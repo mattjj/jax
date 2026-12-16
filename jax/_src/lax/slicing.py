@@ -4185,3 +4185,157 @@ def _dynamic_update_slice_async_done_lower(ctx, future):
 mlir.register_lowering(
     dynamic_update_slice_async_done_p,
     _dynamic_update_slice_async_done_lower, platform='tpu')
+
+
+# -------------------- Local dynamic-shape 1D slicing --------------------
+
+_slice_len_cache: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+
+def _atom_key(a: core.Atom):
+  if type(a) is core.Literal:
+    assert isinstance(a.aval, core.ShapedArray)
+    return (core.Literal, a.aval.dtype, int(a.val))
+  return a
+
+def _check_scalar_int(name: str, *avals):
+  for a in avals:
+    if a.ndim != 0 or not dtypes.issubdtype(a.dtype, np.integer):
+      raise TypeError(f"{name} expects scalar integer index/size, got {a}")
+
+def slice_len(start, stop, dim_size: int):
+  dim_size = operator.index(dim_size)
+  dt = dtypes.result_type(start, stop)
+  return slice_len_p.bind(lax._convert_element_type(start, dt),
+                          lax._convert_element_type(stop, dt), dim_size=dim_size)
+
+def _slice_len_impl(start, stop, *, dim_size: int):
+  s, e = max(0, min(int(start), dim_size)), max(0, min(int(stop), dim_size))
+  return lax._convert_element_type(max(0, e - s), dtypes.dtype(start))
+
+def _slice_len_abstract_eval(start, stop, *, dim_size: int):
+  _check_scalar_int('slice_len', start, stop)
+  if start.dtype != stop.dtype or type(dim_size) is not int or dim_size < 0:
+    raise TypeError(f"invalid slice_len args: {start}, {stop}, {dim_size=}")
+  return core.ShapedArray((), start.dtype)
+
+def _slice_len_staging(trace, source_info, start, stop, *, dim_size: int):
+  key = (id(trace.frame), dim_size, _atom_key(start.val), _atom_key(stop.val))
+  if (out := _slice_len_cache.get(key)) is not None:
+    return out
+  out = trace.default_process_primitive(
+      slice_len_p, (start, stop), dict(dim_size=dim_size),
+      source_info=source_info)
+  _slice_len_cache[key] = out
+  return out
+
+slice_len_p = core.Primitive('slice_len')
+slice_len_p.def_impl(_slice_len_impl)
+slice_len_p.def_abstract_eval(_slice_len_abstract_eval)
+pe.custom_staging_rules[slice_len_p] = _slice_len_staging
+ad.defjvp_zero(slice_len_p)
+
+
+def dyn_slice_1d(x, start, size, *, axis: int = 0):
+  axis = util.canonicalize_axis(axis, np.ndim(x))
+  start = lax._convert_element_type(start, dtypes.dtype(size))
+  return dyn_slice_1d_p.bind(x, start, size, axis=axis)
+
+def _dyn_slice_1d_impl(x, start, size, *, axis: int):
+  n, sz = x.shape[axis], int(size)
+  s = max(0, min(int(start), n))
+  assert 0 <= sz and s + sz <= n, (s, sz, n)
+  starts = [s if i == axis else 0 for i in range(x.ndim)]
+  limits = [s + sz if i == axis else x.shape[i] for i in range(x.ndim)]
+  return slice(x, starts, limits)
+
+def _dyn_slice_1d_aval(x, start, size, axis: int):
+  _check_scalar_int('dyn_slice_1d', start.aval, size.aval)
+  if not 0 <= axis < x.aval.ndim:
+    raise TypeError(f"dyn_slice_1d axis {axis} out of bounds for {x.aval.shape}")
+  sz = int(size.val) if type(size) is core.Literal else size
+  out_shape = util.tuple_update(x.aval.shape, axis, sz)
+  ty = core.ShapedArray if all(type(d) is int for d in out_shape) else core.DShapedArray
+  return ty(out_shape, x.aval.dtype, x.aval.weak_type)
+
+def _dyn_slice_1d_staging(trace, source_info, x, start, size, *, axis: int):
+  aval = _dyn_slice_1d_aval(x, start, size, axis)
+  return trace.emit_eqn([x, start, size], [aval], dyn_slice_1d_p,
+                        dict(axis=axis), core.no_effects, source_info)[0]
+
+def _dyn_slice_1d_typecheck(_, x, start, size, *, axis: int):
+  return [_dyn_slice_1d_aval(x, start, size, axis)], core.no_effects
+
+def _def_first_arg_linear(prim):
+  def jvp(primals, tangents, **params):
+    y = prim.bind(*primals, **params)
+    t = tangents[0]
+    return y, ad_util.p2tz(y) if type(t) is ad_util.Zero else prim.bind(t, *primals[1:], **params)
+  def lin(_, nzs, x, *rest, **params):
+    y = prim.bind(x, *rest, **params)
+    return y, nzs[0], rest, None, (
+        lambda res, _s, tx, *_: prim.bind(tx, *res, **params) if nzs[0] else ad_util.p2tz(y))
+  ad.primitive_jvps[prim] = jvp
+  ad.primitive_linearizations[prim] = lin
+
+def _dyn_slice_1d_transpose(ct, x, start, size, *, axis: int):
+  assert ad.is_undefined_primal(x)
+  if type(ct) is ad_util.Zero:
+    return [ad_util.Zero(x.aval.to_ct_aval()), None, None]
+  dyn_orig, orig_shape = lax._extract_tracers_dyn_shape(x.aval.shape)
+  return [dyn_slice_add_1d_p.bind(ct, start, size, *dyn_orig, axis=axis,
+                                  orig_shape=orig_shape), None, None]
+
+dyn_slice_1d_p = core.Primitive('dyn_slice_1d')
+dyn_slice_1d_p.def_impl(_dyn_slice_1d_impl)
+pe.custom_partial_eval_rules[dyn_slice_1d_p] = partial(
+    pe.typecheck_partial_eval, dyn_slice_1d_p)
+pe.custom_staging_rules[dyn_slice_1d_p] = _dyn_slice_1d_staging
+core.custom_typechecks[dyn_slice_1d_p] = _dyn_slice_1d_typecheck
+_def_first_arg_linear(dyn_slice_1d_p)
+ad.primitive_transposes[dyn_slice_1d_p] = _dyn_slice_1d_transpose
+
+
+def _dyn_slice_add_1d_aval(ct, start, size, dyn_orig, axis: int, orig_shape):
+  _check_scalar_int('dyn_slice_add_1d', start.aval, size.aval, *(d.aval for d in dyn_orig))
+  full = tuple(int(d.val) if type(d) is core.Literal else d
+               for d in lax._merge_dyn_shape(orig_shape, dyn_orig))
+  sz = int(size.val) if type(size) is core.Literal else size
+  if (ct.aval.ndim != len(full) or not 0 <= axis < len(full) or
+      not core.definitely_equal_shape(ct.aval.shape, util.tuple_update(full, axis, sz))):
+    raise TypeError(f"invalid dyn_slice_add_1d {ct.aval.shape} -> {full} at {axis=}")
+  ty = core.ShapedArray if all(type(d) is int for d in full) else core.DShapedArray
+  return ty(full, ct.aval.dtype, ct.aval.weak_type)
+
+def _dyn_slice_add_1d_impl(ct, start, size, *dyn_orig, axis: int, orig_shape):
+  full = lax._merge_dyn_shape(orig_shape, [int(d) for d in dyn_orig])
+  n, sz = full[axis], int(size)
+  s = max(0, min(int(start), n))
+  assert ct.shape[axis] == sz and 0 <= sz and s + sz <= n, (ct.shape, s, sz, full)
+  z = lax.full(full, 0, ct.dtype)
+  return z if sz == 0 else dynamic_update_slice_in_dim(z, ct, s, axis=axis)
+
+def _dyn_slice_add_1d_staging(trace, source_info, ct, start, size, *dyn_orig,
+                              axis: int, orig_shape):
+  aval = _dyn_slice_add_1d_aval(ct, start, size, dyn_orig, axis, orig_shape)
+  return trace.emit_eqn([ct, start, size, *dyn_orig], [aval], dyn_slice_add_1d_p,
+                        dict(axis=axis, orig_shape=orig_shape), core.no_effects,
+                        source_info)[0]
+
+def _dyn_slice_add_1d_typecheck(_, ct, start, size, *dyn_orig, axis: int, orig_shape):
+  return [_dyn_slice_add_1d_aval(ct, start, size, dyn_orig, axis, orig_shape)], core.no_effects
+
+def _dyn_slice_add_1d_transpose(ct, x, start, size, *dyn_orig, axis: int, orig_shape):
+  assert ad.is_undefined_primal(x)
+  nones = [None] * (2 + len(dyn_orig))
+  if type(ct) is ad_util.Zero:
+    return [ad_util.Zero(x.aval.to_ct_aval()), *nones]
+  return [dyn_slice_1d_p.bind(ct, start, size, axis=axis), *nones]
+
+dyn_slice_add_1d_p = core.Primitive('dyn_slice_add_1d')
+dyn_slice_add_1d_p.def_impl(_dyn_slice_add_1d_impl)
+pe.custom_partial_eval_rules[dyn_slice_add_1d_p] = partial(
+    pe.typecheck_partial_eval, dyn_slice_add_1d_p)
+pe.custom_staging_rules[dyn_slice_add_1d_p] = _dyn_slice_add_1d_staging
+core.custom_typechecks[dyn_slice_add_1d_p] = _dyn_slice_add_1d_typecheck
+_def_first_arg_linear(dyn_slice_add_1d_p)
+ad.primitive_transposes[dyn_slice_add_1d_p] = _dyn_slice_add_1d_transpose

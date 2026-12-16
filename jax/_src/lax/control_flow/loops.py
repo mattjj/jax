@@ -726,6 +726,9 @@ def _scan_abstract_eval(*args, reverse, length, ft_in, ft_out, jaxpr,
   if len(args) != len(jaxpr.in_avals):
     raise ValueError("scan number of arguments doesn't match the number "
                      "of jaxpr arguments: {len(args)} vs {len(jaxpr.in_avals)}")
+  if any(type(a) is core.DShapedArray
+         for a in (*args, *jaxpr.in_avals, *jaxpr.out_avals)):
+    raise TypeError("scan does not support dynamic-shaped inputs, carries, or outputs")
   out_carry_avals, y_avals = ft_out.update(jaxpr.out_avals).unpack()
   _, in_carry_avals, _ = ft_in.update(args).unpack()
   if ([i.mat for i in in_carry_avals if isinstance(i, core.ShapedArray)] !=
@@ -808,6 +811,10 @@ def _scan_linearize(is_vjp, nzs, *primals_in, reverse: bool, length: int,
   else:
     assert False, "Fixpoint not reached"
   primal_out_avals, ures_out_avals, sres_out_avals = out_tree.unpack()
+  if any(type(a) is core.DShapedArray for a in (*ures_out_avals, *sres_out_avals)):
+    raise TypeError(
+        "Dynamic-shaped residuals cannot escape scan; wrap the scan body in "
+        "jax.checkpoint")
   num_res_in = len(in_fwd_res) + len(sres_out_avals)
   num_primals_out = len(primal_out_avals)
 
@@ -1361,6 +1368,10 @@ def _scan_typecheck(bind_time, *in_atoms, reverse, length, ft_in, ft_out,
     _, *in_atoms = in_atoms
   core.check_distinct_refs(scan_p, in_atoms)
   avals = [x.aval for x in in_atoms]
+  if any(type(a) is core.DShapedArray
+         for a in (*avals, *jaxpr.in_avals, *jaxpr.out_avals)):
+    raise core.JaxprTypeError(
+        "scan does not support dynamic-shaped inputs, carries, or outputs")
   tc = partial(_typecheck_param, 'scan')
   tc(reverse, 'reverse', 'bool', type(reverse) is bool)
   tc(ft_in, 'ft_in', 'FlatTree', isinstance(ft_in, ft.FlatTree))

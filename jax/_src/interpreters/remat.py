@@ -76,6 +76,9 @@ class RematTracer(core.Tracer['RematTrace']):
     self.val = x
     self.tracer = jaxpr_tracer
 
+  def get_referent(self):
+    return core.get_referent(self.val)
+
 class RematTrace(core.Trace):
   def __init__(self, parent_trace, jaxpr_trace, policy, custom_vjp_rules):
     super().__init__()

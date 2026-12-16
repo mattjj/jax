@@ -906,7 +906,8 @@ def eval_jaxpr(jaxpr: Jaxpr, consts, *args, propagate_source_info=True) -> list[
 
   def write(v: Var, val: Any) -> None:
     if config.enable_checks.value:
-      assert typecheck(v.aval, val), (v.aval, typeof(val), val)
+      aval = subst_axis_sizes(v.aval, env)
+      assert typecheck(aval, val), (aval, typeof(val), val)
     env[v] = val
 
   env: dict[Var, Any] = {}
@@ -2222,6 +2223,11 @@ def _canonicalize_dimension(dim: DimSize) -> DimSize:
     return operator.index(dim)
   except TypeError as e:
     type_error = e
+  if isinstance(dim, Tracer) and config.dynamic_shapes.value:
+    if not (dim.ndim == 0 and dtypes.issubdtype(dim.dtype, np.integer)):
+      raise TypeError(
+          f"Dimensions must be integer scalars; got {dim.ndim=} {dim.dtype=}")
+    return dim
   if is_dim(dim):
     return dim
   else:
@@ -2767,6 +2773,87 @@ class ShapedArray(AbstractValue):
   _hex     = concretization_function_error(hex)
   _oct     = concretization_function_error(oct)
   _index   = concretization_function_error(operator.index)
+
+
+class DShapedArray(ShapedArray):
+  __slots__ = []
+  array_abstraction_level = 3
+
+  def __new__(cls, shape, dtype, weak_type=False, *, sharding=None,
+              manual_axis_type: ManualAxisType = empty_mat,
+              memory_space: MemorySpace = MemorySpace.Device,
+              layout=AutoLayout):
+    shape = tuple(d if type(d) is int or isinstance(d, (Tracer, Var))
+                  else operator.index(d) for d in shape)
+    sharding = _empty_sharding(len(shape)) if sharding is None else sharding
+    obj = object.__new__(cls)
+    for k, v in (('shape', shape), ('dtype', _dtype_object(dtype)),
+                 ('weak_type', weak_type), ('sharding', sharding),
+                 ('manual_axis_type', manual_axis_type),
+                 ('memory_space', get_memory_space(memory_space)),
+                 ('layout', layout), ('_stripped_weak_type', None)):
+      object.__setattr__(obj, k, v)
+    return obj
+
+  def update(self, shape=None, dtype=None, weak_type=None, **kwargs):
+    shape = self.shape if shape is None else tuple(shape)
+    dtype = self.dtype if dtype is None else dtype
+    weak_type = self.weak_type if weak_type is None else weak_type
+    kwargs.setdefault('sharding', self.sharding if len(shape) == len(self.shape)
+                      else _empty_sharding(len(shape)))
+    kwargs.setdefault('manual_axis_type', self.manual_axis_type)
+    kwargs.setdefault('memory_space', self.memory_space)
+    kwargs.setdefault('layout', self.layout)
+    cls = ShapedArray if all(type(d) is int for d in shape) else DShapedArray
+    return cls(shape, dtype, weak_type, **kwargs)
+
+  def __repr__(self):
+    wt_str = ", weak_type=True" if self.weak_type else ""
+    return f'DShapedArray({self.str_short()}{wt_str})'
+
+  @property
+  def size(self):
+    if any(type(d) is int and d == 0 for d in self.shape):
+      return 0
+    return self.shape[0] if len(self.shape) == 1 else math.prod(self.shape)
+
+  def to_tangent_aval(self):
+    return self.update(dtype=primal_dtype_to_tangent_dtype(self.dtype))
+
+  def to_ct_aval(self):
+    return self.update(
+        dtype=primal_dtype_to_tangent_dtype(self.dtype),
+        sharding=primal_sharding_to_cotangent_sharding(self.sharding),
+        manual_axis_type=self.mat.to_ct_mat())
+
+  def update_weak_type(self, weak_type):
+    return self if weak_type == self.weak_type else self.update(weak_type=weak_type)
+
+  def __eq__(self, other):
+    return (type(self) is type(other) and self.dtype == other.dtype
+            and self.weak_type == other.weak_type
+            and definitely_equal_shape(self.shape, other.shape)
+            and (self.sharding, self.manual_axis_type, self.memory_space, self.layout)
+            == (other.sharding, other.manual_axis_type, other.memory_space, other.layout))
+
+  def __hash__(self):
+    return hash((len(self.shape), self.dtype, self.weak_type, self.sharding,
+                 self.manual_axis_type, self.memory_space, self.layout))
+
+
+def subst_axis_sizes(aval: AbstractValue, env: dict[Var, Any]) -> AbstractValue:
+  if type(aval) is not DShapedArray:
+    return aval
+  def _sub(d):
+    if type(d) is not Var:
+      return d
+    v = env[d]
+    if not isinstance(v, Tracer):
+      return int(v)
+    if isinstance(getattr(v, 'val', None), (Var, Literal)):
+      return v
+    return v if isinstance(r := get_referent(v), Tracer) else int(r)
+  return aval.update(shape=tuple(_sub(d) for d in aval.shape))
 
 
 def _get_shape_sharding_str(shape, spec):
@@ -3818,7 +3905,7 @@ def aval_mismatch_extra(a1: AbstractValue, a2: AbstractValue) -> str:
     mismatches = []
     if a1.dtype != a2.dtype:
       mismatches.append('the dtypes do not match')
-    if a1.shape != a2.shape:
+    if not definitely_equal_shape(a1.shape, a2.shape):
       mismatches.append('the shapes do not match')
     if a1.mat != a2.mat:
       mismatches.append('the manual axis types do not match')
@@ -4035,7 +4122,21 @@ def check_type(
     env: dict[Var, Atom],
     ty: AbstractValue,
   ) -> None:
-  return  # Except in above case(s), all syntactic forms are valid
+  if type(ty) is DShapedArray:
+    if all(type(d) is int for d in ty.shape):
+      raise JaxprTypeError(f"DShapedArray with all-static shape: {ty.shape}")
+    for d in ty.shape:
+      if type(d) is int and d >= 0:
+        continue
+      if type(d) is Var:
+        if d not in env:
+          ctx, _ = ctx_factory()
+          raise JaxprTypeError(f"unbound axis size: '{pp_var(d, ctx)}'")
+        if not (type(d.aval) is ShapedArray and not d.aval.shape and
+                dtypes.issubdtype(d.aval.dtype, np.integer)):
+          raise JaxprTypeError(f"invalid axis size type: {d.aval}")
+      else:
+        raise JaxprTypeError(f"unexpected type in shape: {type(d)}")
 
 def check_eqn(prim, in_avals, params):
   for jaxpr in jaxprs_in_params(params):
@@ -4457,6 +4558,11 @@ def pp_var(v: Var | Literal, context: JaxprPpContext, *,
   return pp.text(name)
 
 def pp_aval(a: AbstractValue, context: JaxprPpContext) -> str:
+  if type(a) is DShapedArray:
+    shape = ','.join(str(pp_var(d, context)) if type(d) is Var else str(d)
+                     for d in a.shape)
+    dtype = dtypes.short_dtype_name(a.dtype).replace('void', 'float0')
+    return f'{dtype}[{shape}]'
   return a.str_short(short_dtypes=True)
 
 def pp_vars(vs: Sequence[Atom], context: JaxprPpContext,
@@ -4634,6 +4740,10 @@ def pp_effect(effect: Effect, context: JaxprPpContext) -> pp.Doc:
 def dead_vars(jaxpr: Jaxpr) -> list[list[Var]]:
   """For each eqn in jaxpr, the invars for which that eqn is the last use."""
   seen = {v for v in jaxpr.outvars if isinstance(v, Var)}
+  if config.enable_checks.value:
+    seen.update(d for eqn in jaxpr.eqns for v in eqn.outvars
+                if type(v.aval) is DShapedArray
+                for d in v.aval.shape if type(d) is Var)
   return [[v for v in eqn.invars
            if isinstance(v, Var) and v not in seen and not seen.add(v)]
           for eqn in reversed(jaxpr.eqns)][::-1]

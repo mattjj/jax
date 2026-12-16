@@ -1114,7 +1114,10 @@ def _dced(jaxpr, in_fwd, take, snap_avals, both, out_tree, policy, res, *args):
     if a.memory_space is core.MemorySpace.Host and isinstance(typeof(x), core.ShapedArray):
       x = api.device_put(x, core.MemorySpace.Device, src=core.MemorySpace.Host)
     return core.new_ref(x, memory_space=a.memory_space, kind=a.kind)
-  outs = RematTraced(jaxpr, policy)(*map(bind, take, snap_avals))
+  taken = map(bind, take, snap_avals)
+  outs = (core.eval_jaxpr(jaxpr, (), *taken)
+          if any(type(a) is core.DShapedArray for a in jaxpr.out_avals)
+          else RematTraced(jaxpr, policy)(*taken))
   fwd_ins = [x[1] if i in both else x for i, x in enumerate(ins)]
   return tree_unflatten(out_tree, subs_list(in_fwd, fwd_ins, outs))
 

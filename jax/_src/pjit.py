@@ -272,6 +272,21 @@ def _cpp_pjit(fun: Callable, jit_info: PjitInfo):
     if config.no_tracing.value:
       raise RuntimeError(f"re-tracing function {jit_info.fun_sourceinfo} for "
                          "`jit`, but 'no_tracing' is set")
+    if (not core.trace_state_clean() and any(
+        type(core.typeof(x)) is core.DShapedArray
+        for x in tree_util.tree_leaves((args, kwargs))
+        if isinstance(x, core.Tracer))):
+      if (jit_info.compiler_options_kvs or jit_info.device or jit_info.backend
+          or any(not isinstance(s, UnspecifiedValue)
+                 for s in (*jit_info.in_shardings_leaves,
+                           *jit_info.out_shardings_leaves))
+          or any(l is not None
+                 for l in (*jit_info.in_layouts_leaves,
+                           *jit_info.out_layouts_leaves))):
+        raise NotImplementedError(
+            "jit with dynamic-shaped inputs does not support explicit "
+            "shardings, layouts, device/backend, or compiler_options")
+      return fun(*args, **kwargs), None, False
     p, args_flat = _infer_params(fun, jit_info, args, kwargs)
     (outs, out_flat, out_tree, args_flat, jaxpr,
      executable, pgle_profiler, const_args) = _run_python_pjit(

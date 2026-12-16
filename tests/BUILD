@@ -2374,6 +2374,15 @@ jax_multiplatform_test(
     deps = py_deps("absl/testing"),
 )
 
+jax_multiplatform_test(
+    name = "local_dynamic_shapes_test",
+    srcs = ["local_dynamic_shapes_test.py"],
+    deps = py_deps([
+        "absl/testing",
+        "numpy",
+    ]),
+)
+
 jax_py_test(
     name = "absl_cpp_logging_test",
     srcs = ["absl_cpp_logging_test.py"],

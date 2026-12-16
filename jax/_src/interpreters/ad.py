@@ -332,17 +332,17 @@ def backward_pass3(
       v, = eqn.outvars
       lin_eqns.append(eqn)
       if eqn.primitive.ref_allocating:
-        env[v] = RefAccum(v.aval.inner_aval.to_ct_aval())  # type: ignore
+        env[v] = RefAccum(core.subst_axis_sizes(v.aval.inner_aval, env).to_ct_aval())  # type: ignore
       elif eqn.primitive is core.freeze_p:
-        env[v] = ValAccum(v.aval.to_ct_aval())
+        env[v] = ValAccum(core.subst_axis_sizes(v.aval, env).to_ct_aval())
       elif eqn.primitive is core.accum_grad_in_ref_p:
-        env[v] = RefAccum(v.aval.to_ct_aval())
+        env[v] = RefAccum(core.subst_axis_sizes(v.aval, env).to_ct_aval())
       else:
         assert False
     elif (isinstance(eqn.primitive, VJPNode) or
           any(isinstance(read(x), GradAccum) for x in eqn.invars)):
       for v in eqn.outvars:
-        env[v] = ValAccum(v.aval.to_ct_aval())
+        env[v] = ValAccum(core.subst_axis_sizes(v.aval, env).to_ct_aval())
       lin_eqns.append(eqn)
     else:
       params = eqn.primitive.get_bind_params(eqn.params)

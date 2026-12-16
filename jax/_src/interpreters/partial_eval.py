@@ -40,7 +40,7 @@ from jax._src import tree_util
 from jax._src.core import (
     Trace, Tracer, TraceTag, Jaxpr, Literal, AbstractValue,
     new_jaxpr_eqn, Var, DropVar, Atom, JaxprEqn, Primitive,
-    get_referent, JaxprEqnContext, typeof)
+    DShapedArray, get_referent, JaxprEqnContext, typeof)
 from jax._src.lib import _jax
 from jax._src.source_info_util import SourceInfo
 from jax._src.state.types import AbstractRef, ReadEffect, RefEffect
@@ -144,8 +144,15 @@ class JaxprTrace(Trace):
     return JaxprTracer(self, PartialVal.unknown(aval), Literal(val, aval))
 
   def new_instantiated_const(self, val) -> JaxprTracer:
-    aval = typeof(val)
+    aval = self._lift_tracers_in_aval(typeof(val))
     return JaxprTracer(self, PartialVal.unknown(aval), ConstVar(val))
+
+  def _lift_tracers_in_aval(self, aval: AbstractValue) -> AbstractValue:
+    if type(aval) is not DShapedArray:
+      return aval
+    return aval.update(shape=tuple(
+        self.instantiate_const(self.to_jaxpr_tracer(d)) if isinstance(d, Tracer) else d
+        for d in aval.shape))
 
   def new_arg(self, pval: PartialVal) -> JaxprTracer:
     const = pval.get_known()
@@ -154,7 +161,7 @@ class JaxprTrace(Trace):
     # Most importantly, this guarantees that the unknown jaxpr never uses
     # known inputs (if it needs them, then they get passed through residuals).
     if const is None:
-      aval = pval.get_aval()
+      aval = self._lift_tracers_in_aval(pval.get_aval())
       return JaxprTracer(self, PartialVal.unknown(aval), LambdaBinding())
     else:
       return self.new_const(const)
@@ -189,6 +196,9 @@ class JaxprTrace(Trace):
     tracers = map(self.instantiate_const, tracers)
     avals = [t.aval for t in tracers]
     out_aval, effs = primitive.abstract_eval(*avals, **params)
+    return self._stage_eqn(primitive, tracers, out_aval, effs, params)
+
+  def _stage_eqn(self, primitive, tracers, out_aval, effs, params):
     name_stack = self._current_truncated_name_stack()
     source = source_info_util.current().replace(name_stack=name_stack)
     if primitive.multiple_results:
@@ -305,6 +315,16 @@ class JaxprTrace(Trace):
     for t in out_tracers: t.recipe = eqn
     return out_tracers
 
+def typecheck_partial_eval(primitive: Primitive, trace: JaxprTrace, *tracers, **params):
+  consts = [t.pval.get_known() for t in tracers]
+  if all(c is not None for c in consts):
+    return primitive.bind_with_trace(trace.parent_trace, consts,
+                                    tuple(t.aval for t in tracers), params)
+  tracers = map(trace.instantiate_const, tracers)
+  out_avals, effs = core.custom_typechecks[primitive](False, *tracers, **params)
+  out_aval = out_avals if primitive.multiple_results else out_avals[0]
+  return trace._stage_eqn(primitive, tracers, out_aval, effs, params)
+
 def partition_pvals(
     pvals: list[PartialVal]
   ) -> tuple[list[bool], list[AbstractValue], list[Any]]:
@@ -361,6 +381,8 @@ class JaxprTracer(Tracer[JaxprTrace]):
     if isinstance(self.recipe, JaxprEqnRecipe):
       # TODO broadcast_in_dim can create a new tracer...
       return self.recipe.in_tracers
+    elif type(self.aval) is DShapedArray:
+      return [d for d in self.aval.shape if isinstance(d, JaxprTracer)]
     else:
       return []
 
@@ -606,9 +628,16 @@ def tracers_to_jaxpr(
   def get_atom(t: JaxprTracer) -> Atom:
     return t.recipe if type(t.recipe) is Literal else t_to_var[id(t)]
 
+  def type_substitute(aval: AbstractValue) -> AbstractValue:
+    if type(aval) is DShapedArray:
+      shape = (get_atom(d) if type(d) is JaxprTracer else d for d in aval.shape)
+      return aval.update(shape=tuple(int(d.val) if type(d) is Literal else d
+                                     for d in shape))
+    return aval
+
   def newvar(t: JaxprTracer | None) -> Var:
     assert t is not None
-    var = gensym(t.aval)
+    var = gensym(type_substitute(t.aval))
     var_ = t_to_var.setdefault(id(t), var)
     assert var is var_
     return var
@@ -630,7 +659,7 @@ def tracers_to_jaxpr(
       # TODO broadcast_in_dim can create a new tracer, not present in parents
       if r.eqn_id not in processed_eqn_ids:
         in_atoms = map(get_atom, r.in_tracers)
-        outvars = [DropVar(a) if rf() is None else newvar(rf())
+        outvars = [DropVar(type_substitute(a)) if rf() is None else newvar(rf())
                    for a, rf in zip(r.out_avals, r.out_tracer_refs)]
         eqns.append(new_jaxpr_eqn(in_atoms, outvars, r.primitive, r.params,
                                   r.effects, r.source_info, r.ctx))
@@ -1332,9 +1361,17 @@ def _dce_jaxpr(jaxpr: Jaxpr, used_outputs: tuple[bool, ...],
   def read(v: Var) -> bool:
     return env.get(v, False)
 
+  def mark_shape(v: Var) -> None:
+    if type(v.aval) is DShapedArray:
+      for d in v.aval.shape:
+        if type(d) is Var:
+          env[d] = True
+
   def write(x: Atom, b: bool) -> None:
     if type(x) is Var:
       env[x] = read(x) or b
+      if b:
+        mark_shape(x)
 
   may_have_dead_refs = (core.internal_mutable_array_effect in jaxpr.effects or
                         not all(live_inputs))
@@ -1356,9 +1393,10 @@ def _dce_jaxpr(jaxpr: Jaxpr, used_outputs: tuple[bool, ...],
     used_ins, new_eqn = rule(used_outs, live_ins, eqn)
     if new_eqn is not None:
       new_eqns.append(new_eqn)
+      foreach(mark_shape, new_eqn.outvars)
     foreach(write, eqn.invars, used_ins)
+  foreach(write, jaxpr.invars, instantiate)
   used_inputs = map(read, jaxpr.invars)
-  used_inputs = map(op.or_, instantiate, used_inputs)
 
   invars = [v for v, b in zip(jaxpr.invars, used_inputs)   if b]
   outvars = [v for v, b in zip(jaxpr.outvars, used_outputs) if b]
@@ -1635,6 +1673,10 @@ class JaxprStackFrame:
     return jaxpr, constvals
 
   def newvar(self, aval):
+    if type(aval) is DShapedArray:
+      shape = (d.val if isinstance(d, Tracer) else d for d in aval.shape)
+      aval = aval.update(shape=tuple(int(d.val) if type(d) is Literal else d
+                                     for d in shape))
     return self.gensym(aval)
 
   def find_progenitors(self, tracer):
@@ -1750,6 +1792,7 @@ class DynamicJaxprTrace(core.Trace):
     return DynamicJaxprTracer(self, var.aval, var, source_info, parent)
 
   def new_arg(self, aval, source_info: SourceInfo):
+    aval = self._lift_tracers_in_aval(aval, source_info)
     var = self.frame.newvar(aval)
     tracer = DynamicJaxprTracer(self, aval, var, source_info)
     self.frame.invars.append(var)
@@ -1766,7 +1809,8 @@ class DynamicJaxprTrace(core.Trace):
       assert all(isinstance(x, DynamicJaxprTracer) for x in in_tracers)
       assert all(isinstance(v,  Var)               for v in outvars)
     eqn = TracingEqn(in_tracers, outvars, primitive, params, effects, source_info, ctx)
-    out_tracers = [self.var_to_tracer(v, source_info, eqn) for v in outvars]
+    out_tracers = [DynamicJaxprTracer(self, a, v, source_info, eqn)
+                   for a, v in zip(out_avals, outvars)]
     return eqn, out_tracers
 
   def emit_eqn(self, in_tracers, out_avals, primitive, params, effects, source_info=None, ctx=None):
@@ -1781,8 +1825,17 @@ class DynamicJaxprTrace(core.Trace):
     if tracer is None:
       if aval is None:
         aval = typeof(c)
+      aval = self._lift_tracers_in_aval(aval, source_info)
       tracer = self._new_const(aval, c, source_info)
     return tracer
+
+  def _lift_tracers_in_aval(self, aval, source_info: SourceInfo):
+    if (type(aval) is not DShapedArray or
+        not any(isinstance(d, Tracer) for d in aval.shape)):
+      return aval
+    return aval.update(shape=tuple(
+        self.to_jaxpr_tracer(d, source_info) if isinstance(d, Tracer) else d
+        for d in aval.shape))
 
   pure = lift = new_const
 
@@ -1838,6 +1891,7 @@ class DynamicJaxprTrace(core.Trace):
     # TODO(dougalm): add an attribute to primitives to mark primitives with
     # effectful abstract_eval rules.
     if (primitive.ref_allocating or
+        any(type(a) is DShapedArray for a in avals) or
         primitive.name in ("custom_lin", "call_hi_primitive_linearized",
                            "call_hi_primitive")):
       out_avals, effs = primitive.abstract_eval(*avals, **params)
@@ -1873,7 +1927,7 @@ class DynamicJaxprTrace(core.Trace):
   def process_custom_jvp_call(self, prim, fun: lu.WrappedFun,
                               jvp: lu.WrappedFun, tracers, /, *,
                               symbolic_zeros: bool):
-    if self.requires_low:
+    if self.requires_low or any(type(typeof(t)) is DShapedArray for t in tracers):
       with core.set_current_trace(self):
         return fun.call_wrapped(*tracers)
 
@@ -2339,7 +2393,10 @@ def inline_jaxpr_into_trace(
     src_ = (src if not eqn.source_info.name_stack else
             src.replace(name_stack=src.name_stack + eqn.source_info.name_stack))
     in_tracers = map(partial(inline_atom, src_), eqn.invars)
-    out_avals = [v.aval for v in eqn.outvars]
+    out_avals = [v.aval.update(shape=tuple(env[d] if type(d) is Var else d
+                                           for d in v.aval.shape))
+                 if type(v.aval) is DShapedArray else v.aval
+                 for v in eqn.outvars]
 
     maybe_consts = try_constant_folding(eqn.primitive, in_tracers, eqn.params, out_avals)
     if maybe_consts is not None:

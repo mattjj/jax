@@ -1178,6 +1178,11 @@ def rewriting_take(
   # Computes arr[idx].
   # All supported cases of indexing can be implemented as an XLA gather,
   # followed by an optional reverse and broadcast_in_dim.
+  if (config.dynamic_shapes.value and mode is None and fill_value is None
+      and out_sharding is None and strategy == IndexingStrategy.AUTO):
+    if (out := _try_dynamic_shape_slice(arr, idx)) is not None:
+      return out
+
   indexer = NDIndexer.from_raw_indices(idx, arr.shape)
 
   if not isinstance(strategy, IndexingStrategy):
@@ -1284,6 +1289,49 @@ def _dynamic_slice(arr: Array, indexer: _DynamicSliceIndexer) -> Array:
   if indexer.newaxis_dims:
     result = lax.expand_dims(result, indexer.newaxis_dims)
   return result
+
+
+def _try_dynamic_shape_slice(arr: Array, idx: Any) -> Array | None:
+  raw = idx if isinstance(idx, tuple) else (idx,)
+  consumed = sum(0 if i is None or i is Ellipsis else 1 for i in raw)
+  if raw.count(Ellipsis) > 1 or consumed > arr.ndim:
+    return None
+  is_dyn = lambda i: (isinstance(i, slice) and
+                      (isinstance(i.start, core.Tracer) or isinstance(i.stop, core.Tracer)))
+  expanded = [j for i in raw for j in (
+      [slice(None)] * (arr.ndim - consumed) if i is Ellipsis else [i])]
+  if (type(core.typeof(arr)) is core.DShapedArray and
+      all(i is None or (isinstance(i, slice) and i == slice(None)) for i in expanded)):
+    newaxes = [k for k, i in enumerate(expanded) if i is None]
+    return lax.expand_dims(arr, newaxes) if newaxes else arr
+  if not any(is_dyn(i) for i in expanded):
+    return None
+  static_idx, dyn_slices, out_axis = [], [], 0
+  for i in expanded:
+    if is_dyn(i):
+      if not (i.step is None or (type(i.step) is int and i.step == 1)):
+        return None
+      dyn_slices.append((out_axis, i))
+      static_idx.append(slice(None))
+      out_axis += 1
+    elif isinstance(i, (int, np.integer)) and not isinstance(i, bool):
+      static_idx.append(i)
+    elif i is None or isinstance(i, slice):
+      static_idx.append(i)
+      out_axis += 1
+    else:
+      return None
+  out = (arr if all(isinstance(i, slice) and i == slice(None) for i in static_idx)
+         else rewriting_take(arr, tuple(static_idx)))
+  norm = lambda b, default, d: (
+      default if b is None else b if isinstance(b, core.Tracer)
+      else d + int(b) if int(b) < 0 else int(b))
+  for ax, sl in dyn_slices:
+    if type(dim := out.shape[ax]) is not int:
+      return None
+    s, e = norm(sl.start, 0, dim), norm(sl.stop, dim, dim)
+    out = slicing.dyn_slice_1d(out, s, slicing.slice_len(s, e, dim), axis=ax)
+  return out
 
 
 # TODO(phawkins): re-enable jit after fixing excessive recompilation for
